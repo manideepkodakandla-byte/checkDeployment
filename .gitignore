@@ -1,0 +1,16 @@
+# Maven
+target/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+
+# Environment files
+.env
+.env.*
+
+# IDE / OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
