@@ -30,7 +30,7 @@ export default function App() {
   return (
     <main className="container">
       <section className="card">
-        <h1>Spring Boot + React Starter</h1>
+        <h1>Spring Boot + React Starter — INAM</h1>
         <p className="subtitle">
           Java 21 &bull; Spring Boot &bull; React + Vite &bull; Cloud Run Ready
         </p>
