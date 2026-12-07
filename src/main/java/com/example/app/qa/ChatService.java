@@ -19,14 +19,18 @@ import org.springframework.stereotype.Service;
 /**
  * Parallel multi-turn conversational assistant backed by the exact same
  * deterministic retrieval, abstention gate, and grounded LLM safety pipeline.
- * Saves per-session topic context in memory (with TTL/LRU eviction) and
- * accepts optional client-side session context for stateless resilience.
+ * - Maintains conversation history during the active session.
+ * - Passes relevant previous messages to the LLM for follow-up resolution.
+ * - Allows natural topic switching when a new question matches another doc.
+ * - Retrieves relevant documentation for every question.
+ * - Clears conversation memory when the session ends.
  */
 @Service
 public class ChatService {
 
     private static final int MAX_SESSIONS = 500;
     private static final int MAX_HISTORY_TURNS = 12;
+    private static final int MAX_LLM_CONTEXT_TURNS = 4;
     private static final long SESSION_TTL_MS = 30 * 60_000L;
     private static final Pattern EXPLICIT_FOLLOWUP_PRONOUN = Pattern.compile(
             "^(what\\s+about|how\\s+about|and\\s+for|and\\s+what|what\\s+if|on\\s+(starter|free|basic|hobby|pro|plus|business|growth|enterprise)|for\\s+(starter|free|basic|hobby|pro|plus|business|growth|enterprise|monthly|annual|yearly))\\b|\\b(it|its|that|this|they|them|those)\\b");
@@ -114,26 +118,48 @@ public class ChatService {
 
         String activeTitle = session.lastDocTitle;
         String lastQuestion = session.lastQuestion;
-        boolean tryContext = activeTitle != null && !activeTitle.isBlank() && TextProcessor.looksLikeFollowUp(message);
+        boolean hasContext = activeTitle != null && !activeTitle.isBlank();
+        boolean explicitFollowUp = EXPLICIT_FOLLOWUP_PRONOUN.matcher(message.toLowerCase(Locale.ROOT)).find();
+
+        String retrievalQuery = message;
+        String userQuestionForLlm = message;
         boolean usedContext = false;
-        String resolvedQuestion = message;
-        AskResponse qa;
+        AskResponse qa = null;
 
-        if (tryContext) {
-            String contextualQuery = buildContextualQuery(activeTitle, lastQuestion, message);
-            AskResponse contextualResult = qaService.ask(contextualQuery, useLlm);
-            boolean explicitPronoun = EXPLICIT_FOLLOWUP_PRONOUN.matcher(message.toLowerCase(Locale.ROOT)).find();
-
-            if ("ANSWERED".equals(contextualResult.status()) || "AMBIGUOUS".equals(contextualResult.status())
-                    || explicitPronoun || isQualifierRejection(contextualResult)) {
-                qa = contextualResult;
-                resolvedQuestion = contextualQuery;
-                usedContext = true;
-            } else {
-                qa = qaService.ask(message, useLlm);
+        // 1. Natural topic-switching check: if the message doesn't rely on follow-up pronouns
+        //    and directly matches a documentation article (or triggers a qualifier mismatch) on its own,
+        //    let the user switch topics seamlessly.
+        if (!hasContext || !explicitFollowUp) {
+            AskResponse standaloneProbe = qaService.ask(message, false);
+            if ("ANSWERED".equals(standaloneProbe.status()) || isQualifierRejection(standaloneProbe)) {
+                qa = useLlm
+                        ? qaService.askWithContext(message, message, List.of(), true)
+                        : standaloneProbe;
             }
-        } else {
-            qa = qaService.ask(message, useLlm);
+        }
+
+        // 2. Follow-up / underspecified query: combine with active topic context and pass
+        //    relevant previous conversation turns to the LLM for reference resolution.
+        if (qa == null) {
+            if (hasContext && (explicitFollowUp || TextProcessor.looksLikeFollowUp(message))) {
+                String contextualQuery = buildContextualQuery(activeTitle, lastQuestion, message);
+                List<ChatTurn> relevantHistory = selectRelevantHistory(session, activeTitle);
+                AskResponse contextualResult = qaService.askWithContext(contextualQuery, message, relevantHistory, useLlm);
+
+                if ("ANSWERED".equals(contextualResult.status())
+                        || "AMBIGUOUS".equals(contextualResult.status())
+                        || explicitFollowUp
+                        || isQualifierRejection(contextualResult)) {
+                    qa = contextualResult;
+                    retrievalQuery = contextualQuery;
+                    userQuestionForLlm = message;
+                    usedContext = true;
+                }
+            }
+            if (qa == null) {
+                List<ChatTurn> relevantHistory = hasContext ? selectRelevantHistory(session, activeTitle) : List.of();
+                qa = qaService.askWithContext(message, message, relevantHistory, useLlm);
+            }
         }
 
         if ("ABSTAINED".equals(qa.status()) && qa.confidence() < 0.20 && !isQualifierRejection(qa)) {
@@ -142,7 +168,7 @@ public class ChatService {
                     sessionId,
                     "IRRELEVANT",
                     irrelevantMsg,
-                    resolvedQuestion,
+                    retrievalQuery,
                     session.lastDocId,
                     session.lastDocTitle,
                     usedContext,
@@ -151,7 +177,7 @@ public class ChatService {
                     qa.confidence(),
                     qa.abstentionReason(),
                     null,
-                    recordTurn(session, message, resolvedQuestion, "IRRELEVANT", null, null, irrelevantMsg, nowMs),
+                    recordTurn(session, message, retrievalQuery, "IRRELEVANT", null, null, irrelevantMsg, nowMs),
                     elapsedMs(startNs)
             );
         }
@@ -161,7 +187,9 @@ public class ChatService {
             synchronized (session) {
                 session.lastDocId = primary.docId();
                 session.lastDocTitle = primary.title();
-                session.lastQuestion = resolvedQuestion;
+                session.lastQuestion = userQuestionForLlm.equals(message) && usedContext && !explicitFollowUp
+                        ? retrievalQuery
+                        : (usedContext ? retrievalQuery : message);
                 session.updatedAtMs = nowMs;
             }
         }
@@ -169,7 +197,7 @@ public class ChatService {
         List<ChatTurn> history = recordTurn(
                 session,
                 message,
-                resolvedQuestion,
+                retrievalQuery,
                 qa.status(),
                 qa.citations().isEmpty() ? null : qa.citations().get(0).docId(),
                 qa.citations().isEmpty() ? null : qa.citations().get(0).title(),
@@ -181,7 +209,7 @@ public class ChatService {
                 sessionId,
                 qa.status(),
                 qa.answer(),
-                resolvedQuestion,
+                retrievalQuery,
                 session.lastDocId,
                 session.lastDocTitle,
                 usedContext,
@@ -201,25 +229,51 @@ public class ChatService {
         }
     }
 
+    List<ChatTurn> selectRelevantHistory(ChatSessionState session, String activeTitle) {
+        List<ChatTurn> snapshot;
+        synchronized (session) {
+            snapshot = new ArrayList<>(session.turns);
+        }
+        List<ChatTurn> filtered = new ArrayList<>();
+        for (int i = snapshot.size() - 1; i >= 0 && filtered.size() < MAX_LLM_CONTEXT_TURNS; i--) {
+            ChatTurn turn = snapshot.get(i);
+            if (!"ANSWERED".equals(turn.status()) && !"AMBIGUOUS".equals(turn.status())) {
+                continue;
+            }
+            if (activeTitle != null && turn.docTitle() != null && !activeTitle.equals(turn.docTitle())) {
+                // Stop pulling older turns once we cross back into a different topic.
+                break;
+            }
+            filtered.add(turn);
+        }
+        Collections.reverse(filtered);
+        return filtered;
+    }
+
     private ChatSessionState getOrCreateSession(String sessionId, long nowMs, ChatRequest request) {
         ChatSessionState existing = sessions.get(sessionId);
         if (existing != null && (nowMs - existing.updatedAtMs) < SESSION_TTL_MS) {
             existing.updatedAtMs = nowMs;
-            if ((existing.lastDocTitle == null || existing.lastDocTitle.isBlank())
-                    && request.contextDocTitle() != null && !request.contextDocTitle().isBlank()) {
-                existing.lastDocTitle = request.contextDocTitle().trim();
-                existing.lastQuestion = request.contextQuestion();
-            }
+            seedFallbackContextIfEmpty(existing, request);
             return existing;
         }
         ChatSessionState created = new ChatSessionState();
         created.updatedAtMs = nowMs;
-        if (request.contextDocTitle() != null && !request.contextDocTitle().isBlank()) {
-            created.lastDocTitle = request.contextDocTitle().trim();
-            created.lastQuestion = request.contextQuestion();
-        }
+        seedFallbackContextIfEmpty(created, request);
         sessions.put(sessionId, created);
         return created;
+    }
+
+    private static void seedFallbackContextIfEmpty(ChatSessionState session, ChatRequest request) {
+        if ((session.lastDocTitle == null || session.lastDocTitle.isBlank())
+                && request.contextDocTitle() != null && !request.contextDocTitle().isBlank()) {
+            session.lastDocTitle = request.contextDocTitle().trim();
+            session.lastQuestion = request.contextQuestion();
+        }
+        if (session.turns.isEmpty() && request.history() != null && !request.history().isEmpty()) {
+            int start = Math.max(0, request.history().size() - MAX_HISTORY_TURNS);
+            session.turns.addAll(request.history().subList(start, request.history().size()));
+        }
     }
 
     private List<ChatTurn> recordTurn(

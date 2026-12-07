@@ -89,6 +89,7 @@ export default function App() {
   const [chatOpen, setChatOpen] = useState(false);
   const [chatSessionId, setChatSessionId] = useState(() => savedChat?.sessionId ?? '');
   const [chatMessages, setChatMessages] = useState(() => savedChat?.messages ?? []);
+  const [chatHistory, setChatHistory] = useState(() => savedChat?.history ?? []);
   const [chatContext, setChatContext] = useState(() => savedChat?.context ?? { activeDocId: null, activeDocTitle: null, lastQuestion: null });
   const [chatInput, setChatInput] = useState('');
   const [chatLoading, setChatLoading] = useState(false);
@@ -175,13 +176,13 @@ export default function App() {
       } else {
         window.sessionStorage.setItem(
           CHAT_STORAGE_KEY,
-          JSON.stringify({ sessionId: chatSessionId, messages: chatMessages, context: chatContext })
+          JSON.stringify({ sessionId: chatSessionId, messages: chatMessages, history: chatHistory, context: chatContext })
         );
       }
     } catch {
       // ignore storage quota errors
     }
-  }, [chatSessionId, chatMessages, chatContext]);
+  }, [chatSessionId, chatMessages, chatHistory, chatContext]);
 
   useEffect(() => {
     if (chatOpen) {
@@ -206,6 +207,7 @@ export default function App() {
             message: msg,
             contextDocTitle: chatContext.activeDocTitle,
             contextQuestion: chatContext.lastQuestion,
+            history: chatHistory.slice(-6),
           }),
         });
         const data = await res.json();
@@ -213,6 +215,7 @@ export default function App() {
           throw new Error(data.error || `HTTP ${res.status}`);
         }
         if (data.sessionId) setChatSessionId(data.sessionId);
+        if (Array.isArray(data.history)) setChatHistory(data.history);
         if (data.activeDocTitle) {
           setChatContext({
             activeDocId: data.activeDocId,
@@ -248,12 +251,13 @@ export default function App() {
         setChatLoading(false);
       }
     },
-    [chatInput, chatLoading, chatSessionId, chatContext]
+    [chatInput, chatLoading, chatSessionId, chatHistory, chatContext]
   );
 
   const handleChatReset = async () => {
     const sid = chatSessionId;
     setChatMessages([]);
+    setChatHistory([]);
     setChatContext({ activeDocId: null, activeDocTitle: null, lastQuestion: null });
     setChatSessionId('');
     try {
@@ -820,8 +824,8 @@ export default function App() {
             </div>
             <div className="chat-drawer-actions">
               {chatMessages.length > 0 && (
-                <button type="button" className="chat-head-btn" onClick={handleChatReset} title="Clear conversation context">
-                  Reset
+                <button type="button" className="chat-head-btn" onClick={handleChatReset} title="End session and clear memory">
+                  End Chat
                 </button>
               )}
               <button

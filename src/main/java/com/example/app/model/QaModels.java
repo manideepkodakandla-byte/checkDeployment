@@ -177,6 +177,7 @@ public final class QaModels {
             String message,
             String contextDocTitle,
             String contextQuestion,
+            List<ChatTurn> history,
             Boolean useLlm) {
     }
 

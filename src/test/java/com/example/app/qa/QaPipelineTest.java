@@ -4,8 +4,10 @@ import com.example.app.config.QaProperties;
 import com.example.app.model.QaModels.AskResponse;
 import com.example.app.model.QaModels.ChatRequest;
 import com.example.app.model.QaModels.ChatResponse;
+import com.example.app.model.QaModels.ChatTurn;
 import com.example.app.model.QaModels.DocChunk;
 import com.example.app.model.QaModels.EvaluateResponse;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -302,14 +304,14 @@ class QaPipelineTest {
     @Test
     void parallelChatServiceSavesContextAndRejectsIrrelevantFollowUps() {
         ChatResponse turn1 = chatService.chat(
-                new ChatRequest(null, "What are the API rate limits for the Growth plan?", null, null, false), false);
+                new ChatRequest(null, "What are the API rate limits for the Growth plan?", null, null, null, false), false);
         assertEquals("ANSWERED", turn1.status());
         assertEquals("API Rate Limits", turn1.activeDocTitle());
         String sid = turn1.sessionId();
 
         // Follow-up uses saved context ("API Rate Limits")
         ChatResponse turn2 = chatService.chat(
-                new ChatRequest(sid, "What about Enterprise?", null, null, false), false);
+                new ChatRequest(sid, "What about Enterprise?", null, null, null, false), false);
         assertEquals("ANSWERED", turn2.status());
         assertTrue(turn2.usedContext());
         assertEquals("D-06", turn2.activeDocId());
@@ -317,17 +319,81 @@ class QaPipelineTest {
 
         // Follow-up on unsupported Starter tier still safely abstains
         ChatResponse turn3 = chatService.chat(
-                new ChatRequest(sid, "What about Starter?", null, null, false), false);
+                new ChatRequest(sid, "What about Starter?", null, null, null, false), false);
         assertEquals("ABSTAINED", turn3.status());
         assertTrue(turn3.usedContext());
 
+        // Natural topic switch to CSV export succeeds without mixing API limits
+        ChatResponse topicSwitch = chatService.chat(
+                new ChatRequest(sid, "CSV export?", null, null, null, false), false);
+        assertEquals("ANSWERED", topicSwitch.status());
+        assertEquals("D-03", topicSwitch.activeDocId());
+        assertEquals("Exporting Reports to CSV", topicSwitch.activeDocTitle());
+
         // Irrelevant question is rejected as IRRELEVANT without leaking context
         ChatResponse turn4 = chatService.chat(
-                new ChatRequest(sid, "How is the weather?", null, null, false), false);
+                new ChatRequest(sid, "How is the weather?", null, null, null, false), false);
         assertEquals("IRRELEVANT", turn4.status());
         assertTrue(turn4.irrelevant());
         assertFalse(turn4.usedContext());
 
         chatService.clearSession(sid);
+    }
+
+    @Test
+    void chatPassesRelevantHistoryAndFullArticleToLlmForFollowUpPronouns() {
+        List<String> capturedUserPrompts = new ArrayList<>();
+        OptionalLlmService capturingLlm = new OptionalLlmService(qaProperties, new com.fasterxml.jackson.databind.ObjectMapper()) {
+            @Override
+            public LlmSummaryResult summarizeGrounded(String question, DocChunk winningChunk) {
+                return new LlmSummaryResult(
+                        "Click 'Forgot password?' on the login screen to get a reset link and set an 8+ character password.",
+                        false,
+                        null);
+            }
+
+            @Override
+            public LlmSummaryResult summarizeChatGrounded(
+                    String question, List<ChatTurn> relevantHistory, String docTitle, String docExcerpt) {
+                capturedUserPrompts.add(question + "|" + relevantHistory.size() + "|" + docExcerpt);
+                if (question.toLowerCase().contains("find")) {
+                    return new LlmSummaryResult("Click 'Forgot password?' on the login screen, or check your spam folder for the reset email.", false, null);
+                }
+                if (question.toLowerCase().contains("how long")) {
+                    return new LlmSummaryResult("Your new password must be at least 8 characters long, and reset links expire after 15 minutes.", false, null);
+                }
+                return new LlmSummaryResult(QaService.ABSTAIN_MESSAGE, false, null);
+            }
+        };
+        QaService qaWithHistoryLlm = new QaService(docsIndex, hybridDocumentRetriever, capturingLlm, qaProperties);
+        ChatService chatWithHistoryLlm = new ChatService(qaWithHistoryLlm, qaProperties);
+
+        ChatResponse t1 = chatWithHistoryLlm.chat(
+                new ChatRequest(null, "How do I reset my password?", null, null, null, true), true);
+        assertEquals("ANSWERED", t1.status());
+        String sid = t1.sessionId();
+
+        // Irrelevant turn should NOT pollute relevant history passed to LLM
+        ChatResponse irrelevantTurn = chatWithHistoryLlm.chat(
+                new ChatRequest(sid, "What is my name?", null, null, null, true), true);
+        assertEquals("IRRELEVANT", irrelevantTurn.status());
+
+        ChatResponse t2 = chatWithHistoryLlm.chat(
+                new ChatRequest(sid, "where can I find it", null, null, null, true), true);
+        assertEquals("ANSWERED", t2.status());
+        assertTrue(t2.usedContext());
+        assertTrue(t2.answer().contains("Forgot password?"));
+
+        ChatResponse t3 = chatWithHistoryLlm.chat(
+                new ChatRequest(sid, "how long it should be", null, null, null, true), true);
+        assertEquals("ANSWERED", t3.status());
+        assertTrue(t3.usedContext());
+        assertTrue(t3.answer().contains("15 minutes"));
+
+        assertEquals(2, capturedUserPrompts.size());
+        // History passed to LLM should contain only the relevant answered turns (excluding "What is my name?")
+        assertTrue(capturedUserPrompts.get(0).startsWith("where can I find it|1|"));
+        assertTrue(capturedUserPrompts.get(0).contains("15 minutes")); // Full D-01 article available
+        assertTrue(capturedUserPrompts.get(1).startsWith("how long it should be|2|"));
     }
 }

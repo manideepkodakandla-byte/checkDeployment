@@ -3,6 +3,7 @@ package com.example.app.qa;
 import com.example.app.config.QaProperties;
 import com.example.app.model.QaModels.AskResponse;
 import com.example.app.model.QaModels.CandidateSummary;
+import com.example.app.model.QaModels.ChatTurn;
 import com.example.app.model.QaModels.Citation;
 import com.example.app.model.QaModels.ConfigStatusResponse;
 import com.example.app.model.QaModels.DocArticle;
@@ -86,6 +87,24 @@ public class QaService {
         return computed;
     }
 
+    /**
+     * Conversational entry point used by ChatService: retrieves and enforces the
+     * deterministic gate on retrievalQuery, then passes relevant previous messages
+     * and full winning-article context to the grounded LLM (or extractive fallback).
+     */
+    public AskResponse askWithContext(
+            String rawRetrievalQuery,
+            String rawUserQuestion,
+            List<ChatTurn> relevantHistory,
+            boolean useLlm) {
+        long startNs = System.nanoTime();
+        String retrievalQuery = validateQuestion(rawRetrievalQuery);
+        String userQuestion = validateQuestion(rawUserQuestion);
+        List<ChatTurn> history = relevantHistory == null ? List.of() : relevantHistory;
+        AskResponse result = evaluateSingleClause(retrievalQuery, userQuestion, history, useLlm);
+        return withLatency(result, elapsedMs(startNs));
+    }
+
     private String buildCacheKey(String question, boolean useLlm) {
         String normalized = question.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
         return normalized + "|llm=" + useLlm + "|hybrid=" + retriever.isHybridActive();
@@ -164,6 +183,14 @@ public class QaService {
     }
 
     private AskResponse evaluateSingleClause(String question, boolean useLlm) {
+        return evaluateSingleClause(question, question, List.of(), useLlm);
+    }
+
+    private AskResponse evaluateSingleClause(
+            String question,
+            String llmQuestion,
+            List<ChatTurn> relevantHistory,
+            boolean useLlm) {
         List<TokenEntry> analyzedTokens = TextProcessor.analyzeTokens(question);
         if (TextProcessor.isIrrelevantOrChitChat(question)) {
             return buildAbstainedResponse(
@@ -251,7 +278,9 @@ public class QaService {
             }
         }
 
-        List<String> spotlight = extractSpotlightSentences(question, top.chunk());
+        List<String> spotlight = relevantHistory.isEmpty()
+                ? extractSpotlightSentences(question, top.chunk())
+                : extractSpotlightFromSentences(question, fullArticleSentences(top.chunk().docId()));
         String extractiveAnswer = String.join(" ", spotlight);
         String finalAnswer = extractiveAnswer;
         String modeUsed = "EXTRACTIVE";
@@ -262,7 +291,13 @@ public class QaService {
                 : null;
 
         if (useLlm) {
-            OptionalLlmService.LlmSummaryResult llmResult = llmService.summarizeGrounded(question, top.chunk());
+            OptionalLlmService.LlmSummaryResult llmResult = relevantHistory.isEmpty()
+                    ? llmService.summarizeGrounded(llmQuestion, top.chunk())
+                    : llmService.summarizeChatGrounded(
+                            llmQuestion,
+                            relevantHistory,
+                            top.chunk().title(),
+                            fullArticleText(top.chunk().docId()));
             if (llmResult.summary() != null) {
                 String trimmedSummary = llmResult.summary().trim();
                 if (isLlmAbstention(trimmedSummary)) {
@@ -322,8 +357,29 @@ public class QaService {
         return new ArrayList<>(bestByDoc.values());
     }
 
+    private List<String> fullArticleSentences(String docId) {
+        for (DocArticle article : docsIndex.getArticles()) {
+            if (docId.equals(article.docId())) {
+                return TextProcessor.splitSentences(article.content());
+            }
+        }
+        return List.of();
+    }
+
+    private String fullArticleText(String docId) {
+        for (DocArticle article : docsIndex.getArticles()) {
+            if (docId.equals(article.docId())) {
+                return article.content();
+            }
+        }
+        return "";
+    }
+
     private List<String> extractSpotlightSentences(String question, DocChunk chunk) {
-        List<String> sentences = chunk.sentences();
+        return extractSpotlightFromSentences(question, chunk.sentences());
+    }
+
+    private List<String> extractSpotlightFromSentences(String question, List<String> sentences) {
         if (sentences.size() <= 1) {
             return sentences;
         }
