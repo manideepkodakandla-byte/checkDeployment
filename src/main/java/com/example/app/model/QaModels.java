@@ -161,4 +161,39 @@ public final class QaModels {
             int docCount,
             int chunkCount) {
     }
+
+    public record ChatTurn(
+            String question,
+            String resolvedQuestion,
+            String status,
+            String docId,
+            String docTitle,
+            String answer,
+            long timestampMs) {
+    }
+
+    public record ChatRequest(
+            String sessionId,
+            String message,
+            String contextDocTitle,
+            String contextQuestion,
+            Boolean useLlm) {
+    }
+
+    public record ChatResponse(
+            String sessionId,
+            String status,
+            String answer,
+            String resolvedQuestion,
+            String activeDocId,
+            String activeDocTitle,
+            boolean usedContext,
+            boolean irrelevant,
+            List<Citation> citations,
+            double confidence,
+            String abstentionReason,
+            String policyNotice,
+            List<ChatTurn> history,
+            long latencyMs) {
+    }
 }

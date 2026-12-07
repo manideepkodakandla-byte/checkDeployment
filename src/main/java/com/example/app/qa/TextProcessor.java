@@ -22,6 +22,12 @@ public final class TextProcessor {
     private static final Pattern NON_ALNUM = Pattern.compile("[^a-z0-9\\s]");
     private static final Pattern NEGATION_ABSOLUTE = Pattern.compile(
             "\\b(unlimited|never|no\\s+limit|no\\s+limits|without\\s+limit|infinite|forever)\\b");
+    private static final Pattern GREETING_ONLY = Pattern.compile(
+            "^(hi|hello|hey|good\\s+morning|good\\s+afternoon|good\\s+evening|how\\s+are\\s+you|thanks|thank\\s+you|bye|goodbye|ok|okay)[!.?\\s]*$");
+    private static final Pattern IRRELEVANT_OR_PERSONAL = Pattern.compile(
+            "\\b(weather|temperature|forecast|rain|sunny|climate|joke|poem|riddle|song|movie|cricket|football|bitcoin|stock\\s+price|president|prime\\s+minister|capital\\s+of|what\\s+time\\s+is\\s+it|today'?s\\s+date|my\\s+name|your\\s+name|who\\s+am\\s+i|who\\s+are\\s+you|how\\s+old\\s+are\\s+you|where\\s+are\\s+you\\s+from|what\\s+is\\s+my\\s+email|what'?s\\s+my\\s+email|what\\s+is\\s+my\\s+password|what'?s\\s+my\\s+password|tell\\s+me\\s+my\\s+password|show\\s+my\\s+password)\\b");
+    private static final Pattern FOLLOW_UP_CUE = Pattern.compile(
+            "^(what\\s+about|how\\s+about|and\\s+for|and\\s+what|what\\s+if|how\\s+long|does\\s+it|is\\s+it|can\\s+it|can\\s+i|can\\s+we|what\\s+are\\s+its|on\\s+(starter|free|basic|hobby|pro|plus|business|growth|enterprise)|for\\s+(starter|free|basic|hobby|pro|plus|business|growth|enterprise|monthly|annual|yearly))\\b|\\b(it|its|that|this|they|them|those)\\b");
 
     private static final Set<String> STOPWORDS = Set.of(
             "a", "able", "an", "and", "are", "as", "at", "be", "been", "being", "by",
@@ -218,6 +224,35 @@ public final class TextProcessor {
         }
         Matcher m = NEGATION_ABSOLUTE.matcher(question.toLowerCase(Locale.ROOT));
         return m.find();
+    }
+
+    public static boolean isGreeting(String question) {
+        if (question == null) {
+            return false;
+        }
+        return GREETING_ONLY.matcher(question.trim().toLowerCase(Locale.ROOT)).matches();
+    }
+
+    public static boolean isIrrelevantOrChitChat(String question) {
+        if (question == null || question.isBlank()) {
+            return false;
+        }
+        String lower = question.trim().toLowerCase(Locale.ROOT);
+        if (GREETING_ONLY.matcher(lower).matches()) {
+            return true;
+        }
+        return IRRELEVANT_OR_PERSONAL.matcher(lower).find();
+    }
+
+    public static boolean looksLikeFollowUp(String message) {
+        if (message == null || message.isBlank()) {
+            return false;
+        }
+        String lower = message.trim().toLowerCase(Locale.ROOT);
+        if (FOLLOW_UP_CUE.matcher(lower).find()) {
+            return true;
+        }
+        return tokenize(message).size() <= 3;
     }
 
     public static Set<String> extractPlanTiers(List<TokenEntry> entries) {

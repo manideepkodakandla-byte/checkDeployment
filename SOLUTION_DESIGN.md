@@ -100,7 +100,7 @@ $$\text{Confidence}(Q^*, c) = \left(0.55 \cdot \text{BM25}_{\text{ratio}} + 0.30
 
 ### 4.4 Optional Grounded LLM Rewrite (Automatic When Configured)
 - **No LLM Key Configured (Extractive Default):** Sentence-level extractive answer + highlighted source excerpt + citation. Zero hallucination risk.
-- **When `QA_LLM_API_KEY` Is Configured (`LLM_GROUNDED`):** Invoked **automatically by default** (unless `useLlm: false` is explicitly passed to `/api/ask`) and **only after** the abstention gate passes. Receives *only* the winning chunk(s) with strict instructions to summarize in 1–2 plain-English sentences using only provided facts (`gemini-2.5-flash` / OpenAI `gpt-4o-mini` / Azure). On timeout (`3s` read / `1.5s` connect), missing key, HTTP 429, or 5xx error, it falls back seamlessly to the deterministic extractive answer (`fallbackUsed: true`).
+- **When `QA_LLM_API_KEY` Is Configured (`LLM_GROUNDED`):** Invoked **automatically by default** (unless `useLlm: false` is explicitly passed to `/api/ask`) and **only after** the abstention gate passes. Receives *only* the winning chunk(s) wrapped in `<doc_excerpt>` / `<admin_question>` XML delimiters with strict instructions to summarize in 1–2 plain-English sentences using only provided facts (`gemini-3.5-flash-lite` with `thinkingLevel: minimal` / OpenAI `gpt-4o-mini` / Azure). On timeout (`3s` read / `1.5s` connect), missing key, HTTP 429, or 5xx error, it falls back seamlessly to the deterministic extractive answer (`fallbackUsed: true`).
 
 ### 4.5 Thresholds, Timeouts & Guardrails (Configurable via Env / `application.properties`)
 All magic numbers are externalized as configuration properties so support/ops can tune precision vs. recall without code changes:

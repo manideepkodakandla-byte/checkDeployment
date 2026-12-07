@@ -7,6 +7,18 @@ const ADVERSARIAL_EXAMPLES = [
   { label: 'Multi-part: Reset + Salesforce', question: 'How do I reset my password and connect to Salesforce?' },
 ];
 
+const CHAT_STORAGE_KEY = 'solstice_docs_chat_session';
+
+function loadSavedChatState() {
+  try {
+    const raw = window.sessionStorage.getItem(CHAT_STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
 function pct(value) {
   return `${Math.round((value ?? 0) * 100)}%`;
 }
@@ -70,6 +82,17 @@ export default function App() {
 
   const [evalResult, setEvalResult] = useState(null);
   const [evalLoading, setEvalLoading] = useState(false);
+
+  // Side chatbot drawer: always starts closed when page/tab opens;
+  // sessionStorage keeps context only for the open tab and clears when closed & reopened.
+  const [savedChat] = useState(() => loadSavedChatState());
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatSessionId, setChatSessionId] = useState(() => savedChat?.sessionId ?? '');
+  const [chatMessages, setChatMessages] = useState(() => savedChat?.messages ?? []);
+  const [chatContext, setChatContext] = useState(() => savedChat?.context ?? { activeDocId: null, activeDocTitle: null, lastQuestion: null });
+  const [chatInput, setChatInput] = useState('');
+  const [chatLoading, setChatLoading] = useState(false);
+  const chatEndRef = useRef(null);
 
   const abortRef = useRef(null);
 
@@ -145,6 +168,104 @@ export default function App() {
     }
   }, [activeTab, evalResult, evalLoading, runEvaluation]);
 
+  useEffect(() => {
+    try {
+      if (chatMessages.length === 0 && !chatContext.activeDocTitle && !chatSessionId) {
+        window.sessionStorage.removeItem(CHAT_STORAGE_KEY);
+      } else {
+        window.sessionStorage.setItem(
+          CHAT_STORAGE_KEY,
+          JSON.stringify({ sessionId: chatSessionId, messages: chatMessages, context: chatContext })
+        );
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [chatSessionId, chatMessages, chatContext]);
+
+  useEffect(() => {
+    if (chatOpen) {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [chatMessages, chatOpen]);
+
+  const sendChatMessage = useCallback(
+    async (textOverride) => {
+      const msg = (textOverride ?? chatInput).trim();
+      if (!msg || chatLoading) return;
+
+      setChatInput('');
+      setChatMessages((prev) => [...prev, { role: 'user', text: msg }]);
+      setChatLoading(true);
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: chatSessionId || null,
+            message: msg,
+            contextDocTitle: chatContext.activeDocTitle,
+            contextQuestion: chatContext.lastQuestion,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        if (data.sessionId) setChatSessionId(data.sessionId);
+        if (data.activeDocTitle) {
+          setChatContext({
+            activeDocId: data.activeDocId,
+            activeDocTitle: data.activeDocTitle,
+            lastQuestion: data.status === 'ANSWERED' ? msg : chatContext.lastQuestion,
+          });
+        }
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            role: 'bot',
+            status: data.status,
+            text: data.answer,
+            irrelevant: Boolean(data.irrelevant),
+            usedContext: Boolean(data.usedContext),
+            resolvedQuestion: data.resolvedQuestion,
+            sourceTitle: data.citations?.[0]?.title ?? null,
+            sourceDocId: data.citations?.[0]?.docId ?? null,
+            abstentionReason: data.abstentionReason ?? null,
+          },
+        ]);
+      } catch (err) {
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            role: 'bot',
+            status: 'ERROR',
+            text: err instanceof Error ? err.message : 'Unable to reach assistant.',
+            irrelevant: false,
+          },
+        ]);
+      } finally {
+        setChatLoading(false);
+      }
+    },
+    [chatInput, chatLoading, chatSessionId, chatContext]
+  );
+
+  const handleChatReset = async () => {
+    const sid = chatSessionId;
+    setChatMessages([]);
+    setChatContext({ activeDocId: null, activeDocTitle: null, lastQuestion: null });
+    setChatSessionId('');
+    try {
+      window.sessionStorage.removeItem(CHAT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    if (sid) {
+      fetch(`/api/chat/${encodeURIComponent(sid)}`, { method: 'DELETE' }).catch(() => {});
+    }
+  };
+
   const handleSubmit = (e) => {
     e.preventDefault();
     askQuestion();
@@ -164,7 +285,15 @@ export default function App() {
     });
   };
 
-  const customerStatusLabel = (status) => {
+  const isIrrelevantResult = (res) =>
+    res?.status === 'ABSTAINED' &&
+    ((res.confidence ?? 0) < 0.2 ||
+      (res.abstentionReason ?? '').toLowerCase().includes('irrelevant'));
+
+  const customerStatusLabel = (status, res = null) => {
+    if (status === 'ABSTAINED' && isIrrelevantResult(res)) {
+      return 'Irrelevant / Out of Scope';
+    }
     switch (status) {
       case 'ANSWERED':
         return 'Answer Found';
@@ -306,8 +435,8 @@ export default function App() {
               <section className="panel result-panel">
                 <div className="result-header">
                   <div className="status-group">
-                    <span className={`status-badge status-${result.status.toLowerCase()}`}>
-                      {debugMode ? result.status : customerStatusLabel(result.status)}
+                    <span className={`status-badge status-${isIrrelevantResult(result) && !debugMode ? 'irrelevant' : result.status.toLowerCase()}`}>
+                      {debugMode ? result.status : customerStatusLabel(result.status, result)}
                     </span>
                     {(debugMode || showInspector) && (
                       <span className="meta-small">
@@ -359,9 +488,18 @@ export default function App() {
                 {result.status === 'ABSTAINED' && (
                   <div className="answer-box answer-abstained">
                     <div className="answer-label">
-                      {debugMode ? 'Abstained (No Hallucination)' : 'No Documentation Match'}
+                      {isIrrelevantResult(result)
+                        ? 'Irrelevant to Documentation'
+                        : debugMode
+                          ? 'Abstained (No Hallucination)'
+                          : 'No Documentation Match'}
                     </div>
                     <p className="answer-text">{result.answer}</p>
+                    {!debugMode && isIrrelevantResult(result) && (
+                      <p className="abstention-reason">
+                        This question appears irrelevant or outside Solstice Learning&apos;s documentation.
+                      </p>
+                    )}
                     {(debugMode || showInspector) && result.abstentionReason && (
                       <p className="abstention-reason">
                         <strong>Reason:</strong> {result.abstentionReason}
@@ -656,6 +794,125 @@ export default function App() {
           </section>
         )}
       </main>
+
+      {!chatOpen && (
+        <button
+          type="button"
+          className="chat-launcher"
+          onClick={() => setChatOpen(true)}
+          aria-label="Open Docs Assistant Chat"
+        >
+          <span>Docs Helper Chat</span>
+          {chatContext.activeDocTitle && <span className="chat-launcher-dot" title="Saved session context" />}
+        </button>
+      )}
+
+      {chatOpen && (
+        <aside className="chat-drawer" aria-label="Solstice Docs Helper Chatbot">
+          <div className="chat-drawer-head">
+            <div>
+              <div className="chat-drawer-title">Docs Helper Chat</div>
+              <div className="chat-drawer-sub">
+                {chatContext.activeDocTitle
+                  ? `Saved context: ${chatContext.activeDocTitle}`
+                  : 'Tab session context (resets when browser closes)'}
+              </div>
+            </div>
+            <div className="chat-drawer-actions">
+              {chatMessages.length > 0 && (
+                <button type="button" className="chat-head-btn" onClick={handleChatReset} title="Clear conversation context">
+                  Reset
+                </button>
+              )}
+              <button
+                type="button"
+                className="chat-head-btn"
+                onClick={() => setChatOpen(false)}
+                aria-label="Close chat"
+              >
+                &times;
+              </button>
+            </div>
+          </div>
+
+          <div className="chat-messages">
+            {chatMessages.length === 0 && (
+              <div className="chat-empty">
+                <p>
+                  Ask a question or follow up on a topic — I remember the current topic while this tab stays open and reject unrelated questions.
+                </p>
+                <div className="chat-starter-chips">
+                  <button
+                    type="button"
+                    className="chip"
+                    onClick={() => sendChatMessage('What are the API rate limits for the Growth plan?')}
+                  >
+                    Growth plan API rate limits?
+                  </button>
+                  <button
+                    type="button"
+                    className="chip"
+                    onClick={() => sendChatMessage('How do I reset my password?')}
+                  >
+                    How do I reset my password?
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {chatMessages.map((msg, idx) => (
+              <div key={idx} className={`chat-msg chat-msg-${msg.role}`}>
+                <div className={`chat-bubble chat-bubble-${msg.role} ${msg.irrelevant ? 'chat-bubble-irrelevant' : ''}`}>
+                  {msg.role === 'bot' && msg.irrelevant && (
+                    <div className="chat-tag chat-tag-irrelevant">Irrelevant / Out of Scope</div>
+                  )}
+                  {msg.role === 'bot' && msg.usedContext && !msg.irrelevant && (
+                    <div className="chat-tag chat-tag-context">Used saved context</div>
+                  )}
+                  <div>{msg.text}</div>
+                  {msg.role === 'bot' && msg.sourceTitle && (
+                    <div className="chat-source-pill">Source: {msg.sourceTitle}</div>
+                  )}
+                  {msg.role === 'bot' && msg.status === 'ABSTAINED' && msg.abstentionReason && !msg.irrelevant && (
+                    <div className="chat-reason">{msg.abstentionReason}</div>
+                  )}
+                </div>
+              </div>
+            ))}
+
+            {chatLoading && (
+              <div className="chat-msg chat-msg-bot">
+                <div className="chat-bubble chat-bubble-bot muted">Thinking...</div>
+              </div>
+            )}
+            <div ref={chatEndRef} />
+          </div>
+
+          <form
+            className="chat-input-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              sendChatMessage();
+            }}
+          >
+            <input
+              type="text"
+              className="chat-input"
+              value={chatInput}
+              maxLength={config?.maxQuestionChars ?? 500}
+              onChange={(e) => setChatInput(e.target.value)}
+              placeholder={
+                chatContext.activeDocTitle
+                  ? `Follow up on ${chatContext.activeDocTitle} or ask new...`
+                  : 'Ask about Solstice docs...'
+              }
+            />
+            <button type="submit" className="chat-send-btn" disabled={chatLoading || !chatInput.trim()}>
+              Send
+            </button>
+          </form>
+        </aside>
+      )}
     </div>
   );
 }

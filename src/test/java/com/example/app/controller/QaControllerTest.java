@@ -87,4 +87,28 @@ class QaControllerTest {
                 .andExpect(status().isTooManyRequests())
                 .andExpect(jsonPath("$.error").isNotEmpty());
     }
+
+    @Test
+    void chatEndpointSupportsContextFollowUpsAndIrrelevantGuard() throws Exception {
+        mockMvc.perform(post("/api/chat")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"message\":\"What is my name?\",\"useLlm\":false}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("IRRELEVANT"))
+                .andExpect(jsonPath("$.irrelevant").value(true));
+
+        mockMvc.perform(post("/api/chat")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sessionId\":\"sess-1\",\"message\":\"What are the API rate limits for the Growth plan?\",\"useLlm\":false}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ANSWERED"))
+                .andExpect(jsonPath("$.activeDocTitle").value("API Rate Limits"));
+
+        mockMvc.perform(post("/api/chat")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sessionId\":\"sess-1\",\"message\":\"What about Enterprise?\",\"useLlm\":false}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ANSWERED"))
+                .andExpect(jsonPath("$.usedContext").value(true));
+    }
 }

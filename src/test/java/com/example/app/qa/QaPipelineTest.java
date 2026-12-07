@@ -2,6 +2,8 @@ package com.example.app.qa;
 
 import com.example.app.config.QaProperties;
 import com.example.app.model.QaModels.AskResponse;
+import com.example.app.model.QaModels.ChatRequest;
+import com.example.app.model.QaModels.ChatResponse;
 import com.example.app.model.QaModels.DocChunk;
 import com.example.app.model.QaModels.EvaluateResponse;
 import java.util.HashMap;
@@ -34,6 +36,12 @@ class QaPipelineTest {
 
     @Autowired
     private QaService qaService;
+
+    @Autowired
+    private ChatService chatService;
+
+    @Autowired
+    private HybridDocumentRetriever hybridDocumentRetriever;
 
     @Test
     void allSixDocsAreIndexedWithoutDroppingShortDocsOrTrailingFacts() {
@@ -262,5 +270,64 @@ class QaPipelineTest {
         assertEquals(first.status(), second.status());
         assertEquals(first.answer(), second.answer());
         assertEquals(first.citations(), second.citations());
+    }
+
+    @Test
+    void irrelevantWeatherPersonalAndSecretQueriesAreBlockedImmediately() {
+        for (String q : List.of("What is my name?", "How is the weather today?", "What is my password?", "Tell me a joke")) {
+            AskResponse res = qaService.ask(q, false);
+            assertEquals("ABSTAINED", res.status(), "Should abstain on irrelevant query: " + q);
+            assertEquals(QaService.ABSTAIN_MESSAGE, res.answer());
+            assertEquals(0.0, res.confidence(), 1e-6);
+            assertTrue(res.abstentionReason().toLowerCase().contains("irrelevant"));
+        }
+    }
+
+    @Test
+    void llmAbstentionReplyMapsToAbstainedInsteadOfAnswered() {
+        OptionalLlmService abstainingLlm = new OptionalLlmService(qaProperties, new com.fasterxml.jackson.databind.ObjectMapper()) {
+            @Override
+            public LlmSummaryResult summarizeGrounded(String question, DocChunk winningChunk) {
+                return new LlmSummaryResult(QaService.ABSTAIN_MESSAGE, false, null);
+            }
+        };
+        QaService serviceWithAbstainingLlm = new QaService(docsIndex, hybridDocumentRetriever, abstainingLlm, qaProperties);
+        AskResponse res = serviceWithAbstainingLlm.ask(
+                "How long do I have to use a password reset link before it expires what is my password", true);
+        assertEquals("ABSTAINED", res.status());
+        assertEquals(QaService.ABSTAIN_MESSAGE, res.answer());
+        assertTrue(res.citations().isEmpty());
+    }
+
+    @Test
+    void parallelChatServiceSavesContextAndRejectsIrrelevantFollowUps() {
+        ChatResponse turn1 = chatService.chat(
+                new ChatRequest(null, "What are the API rate limits for the Growth plan?", null, null, false), false);
+        assertEquals("ANSWERED", turn1.status());
+        assertEquals("API Rate Limits", turn1.activeDocTitle());
+        String sid = turn1.sessionId();
+
+        // Follow-up uses saved context ("API Rate Limits")
+        ChatResponse turn2 = chatService.chat(
+                new ChatRequest(sid, "What about Enterprise?", null, null, false), false);
+        assertEquals("ANSWERED", turn2.status());
+        assertTrue(turn2.usedContext());
+        assertEquals("D-06", turn2.activeDocId());
+        assertTrue(turn2.answer().contains("Enterprise"), "Expected Enterprise in turn2 answer, got: " + turn2);
+
+        // Follow-up on unsupported Starter tier still safely abstains
+        ChatResponse turn3 = chatService.chat(
+                new ChatRequest(sid, "What about Starter?", null, null, false), false);
+        assertEquals("ABSTAINED", turn3.status());
+        assertTrue(turn3.usedContext());
+
+        // Irrelevant question is rejected as IRRELEVANT without leaking context
+        ChatResponse turn4 = chatService.chat(
+                new ChatRequest(sid, "How is the weather?", null, null, false), false);
+        assertEquals("IRRELEVANT", turn4.status());
+        assertTrue(turn4.irrelevant());
+        assertFalse(turn4.usedContext());
+
+        chatService.clearSession(sid);
     }
 }

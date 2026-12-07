@@ -165,6 +165,16 @@ public class QaService {
 
     private AskResponse evaluateSingleClause(String question, boolean useLlm) {
         List<TokenEntry> analyzedTokens = TextProcessor.analyzeTokens(question);
+        if (TextProcessor.isIrrelevantOrChitChat(question)) {
+            return buildAbstainedResponse(
+                    question,
+                    analyzedTokens,
+                    null,
+                    List.of(),
+                    "Irrelevant question: personal, weather, or conversational queries are outside Solstice Learning documentation.",
+                    "GUARDRAIL"
+            );
+        }
         RetrievalResult retrieval = retriever.retrieveWithMode(question, 5);
         List<ScoredChunk> ranked = retrieval.chunks();
         String retrievalMode = retrieval.retrievalMode();
@@ -254,7 +264,18 @@ public class QaService {
         if (useLlm) {
             OptionalLlmService.LlmSummaryResult llmResult = llmService.summarizeGrounded(question, top.chunk());
             if (llmResult.summary() != null) {
-                finalAnswer = llmResult.summary();
+                String trimmedSummary = llmResult.summary().trim();
+                if (isLlmAbstention(trimmedSummary)) {
+                    return buildAbstainedResponse(
+                            question,
+                            analyzedTokens,
+                            top,
+                            candidateSummaries,
+                            "Retrieved documentation excerpt does not directly answer the specific question.",
+                            retrievalMode
+                    );
+                }
+                finalAnswer = trimmedSummary;
                 modeUsed = "LLM_GROUNDED";
             } else {
                 fallbackUsed = llmResult.fallbackUsed();
@@ -392,9 +413,18 @@ public class QaService {
         );
     }
 
+    private static boolean isLlmAbstention(String summary) {
+        return summary != null
+                && summary.toLowerCase(Locale.ROOT).startsWith("i don't have an answer for that");
+    }
+
     private String buildAbstentionReason(ScoredChunk top, boolean passesConfidence, boolean passesCoverage) {
         if (top.qualifierMismatch() && top.tierMismatchReason() != null) {
             return top.tierMismatchReason();
+        }
+        if (top.confidence() < 0.20) {
+            return String.format("Irrelevant or out-of-scope query (confidence %.0f%% well below %.0f%% threshold).",
+                    top.confidence() * 100, properties.getConfidenceThreshold() * 100);
         }
         List<String> reasons = new ArrayList<>();
         if (!top.unmatchedTerms().isEmpty()) {
